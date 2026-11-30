@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: nightpulse-payment-verifier
+    runtime: node
+    plan: free
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: SEPAY_API_TOKEN
+        sync: false
+      - key: SEPAY_ACCOUNT_NUMBER
+        value: "4716072005"
+      - key: SEPAY_API_URL
+        value: https://my.sepay.vn/userapi/transactions/list
+      - key: CORS_ORIGINS
+        value: "*"
