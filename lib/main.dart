@@ -171,16 +171,16 @@ class VietQRConfig {
   }
 }
 
-class PaymentVerificationException implements Exception {
+class ManualPaymentException implements Exception {
   final String message;
 
-  const PaymentVerificationException(this.message);
+  const ManualPaymentException(this.message);
 
   @override
   String toString() => message;
 }
 
-class PaymentVerificationConfig {
+class ManualPaymentConfig {
   static const String apiBaseUrl = String.fromEnvironment(
     'PAYMENT_API_BASE_URL',
   );
@@ -198,75 +198,123 @@ class PaymentVerificationConfig {
     return 'LV101$suffix';
   }
 
-  static Future<bool> checkPayment({
+  static Future<String> submitRequest({
     required String orderCode,
     required int amount,
+    required String tableId,
+    required String tableName,
+    required String tableZone,
+    required String customerName,
+    required String phone,
+    required String bookingDate,
+    required String bookingTime,
   }) async {
-    final configuredBaseUrl = apiBaseUrl.trim();
-    if (configuredBaseUrl.isEmpty) {
-      throw const PaymentVerificationException(
-        'Chưa cấu hình URL backend xác nhận thanh toán.',
-      );
-    }
-
-    final baseUri = Uri.tryParse(configuredBaseUrl);
-    if (baseUri == null ||
-        !baseUri.hasScheme ||
-        baseUri.host.isEmpty ||
-        !{'http', 'https'}.contains(baseUri.scheme)) {
-      throw const PaymentVerificationException(
-        'URL backend xác nhận thanh toán không hợp lệ.',
-      );
-    }
-
-    final statusUri = baseUri
-        .resolve('/api/payments/status')
-        .replace(
-          queryParameters: {
-            'orderCode': orderCode,
-            'amount': amount.toString(),
-          },
-        );
-
-    http.Response response;
+    final requestUri = _endpoint('/api/manual-payments');
     try {
-      response = await http
-          .get(statusUri, headers: const {'Accept': 'application/json'})
+      final response = await http
+          .post(
+            requestUri,
+            headers: const {
+              'Accept': 'application/json',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              'orderCode': orderCode,
+              'amount': amount,
+              'tableId': tableId,
+              'tableName': tableName,
+              'tableZone': tableZone,
+              'customerName': customerName,
+              'phone': phone,
+              'bookingDate': bookingDate,
+              'bookingTime': bookingTime,
+            }),
+          )
           .timeout(const Duration(seconds: 8));
+      final payload = _decodeResponse(response);
+      final status = payload['status'];
+      if (!{'pending', 'approved', 'rejected'}.contains(status)) {
+        throw const ManualPaymentException(
+          'Backend trả về trạng thái yêu cầu không hợp lệ.',
+        );
+      }
+      return status as String;
     } on http.ClientException {
-      throw const PaymentVerificationException(
+      throw const ManualPaymentException(
         'Không kết nối được backend xác nhận thanh toán.',
       );
     } on TimeoutException {
-      throw const PaymentVerificationException(
+      throw const ManualPaymentException(
         'Backend xác nhận thanh toán phản hồi quá lâu.',
       );
     }
+  }
 
+  static Future<String> checkStatus({required String orderCode}) async {
+    try {
+      final statusUri = _endpoint('/api/manual-payments/status')
+          .replace(queryParameters: {'orderCode': orderCode});
+      final response = await http
+          .get(statusUri, headers: const {'Accept': 'application/json'})
+          .timeout(const Duration(seconds: 8));
+      final payload = _decodeResponse(response);
+      final status = payload['status'];
+      if (!{'pending', 'approved', 'rejected'}.contains(status)) {
+        throw const ManualPaymentException(
+          'Backend trả về trạng thái yêu cầu không hợp lệ.',
+        );
+      }
+      return status as String;
+    } on http.ClientException {
+      throw const ManualPaymentException(
+        'Không kết nối được backend xác nhận thanh toán.',
+      );
+    } on TimeoutException {
+      throw const ManualPaymentException(
+        'Backend xác nhận thanh toán phản hồi quá lâu.',
+      );
+    }
+  }
+
+  static Uri _endpoint(String path) {
+    final configuredBaseUrl = apiBaseUrl.trim();
+    final baseUri = Uri.tryParse(configuredBaseUrl);
+    if (configuredBaseUrl.isEmpty ||
+        baseUri == null ||
+        !baseUri.hasScheme ||
+        baseUri.host.isEmpty ||
+        !{'http', 'https'}.contains(baseUri.scheme)) {
+      throw const ManualPaymentException(
+        'URL backend xác nhận thanh toán chưa được cấu hình hợp lệ.',
+      );
+    }
+    return baseUri.resolve(path);
+  }
+
+  static Map<String, dynamic> _decodeResponse(http.Response response) {
     dynamic payload;
     try {
       payload = jsonDecode(response.body);
     } on FormatException {
-      throw const PaymentVerificationException(
+      throw const ManualPaymentException(
         'Backend trả về dữ liệu xác nhận không hợp lệ.',
       );
     }
 
-    if (response.statusCode != 200) {
-      final error = payload is Map ? payload['error'] : null;
-      throw PaymentVerificationException(
+    if (payload is! Map<String, dynamic>) {
+      throw const ManualPaymentException(
+        'Backend trả về dữ liệu xác nhận không hợp lệ.',
+      );
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final error = payload['error'];
+      throw ManualPaymentException(
         error is String
             ? error
-            : 'Backend không xác nhận được thanh toán (HTTP ${response.statusCode}).',
+            : 'Backend không xử lý được yêu cầu (HTTP ${response.statusCode}).',
       );
     }
-    if (payload is! Map<String, dynamic> || payload['paid'] is! bool) {
-      throw const PaymentVerificationException(
-        'Backend trả về trạng thái thanh toán không hợp lệ.',
-      );
-    }
-
-    return payload['paid'] as bool;
+    return payload;
   }
 }
 
@@ -2132,9 +2180,11 @@ class FloorPlanScreen extends StatelessWidget {
     final user = provider.currentUser!;
     DateTime chosenDate = provider.selectedDate;
     TimeOfDay chosenTime = const TimeOfDay(hour: 21, minute: 30);
-    var orderCode = PaymentVerificationConfig.generateOrderCode();
+    final orderCode = ManualPaymentConfig.generateOrderCode();
     Timer? pollingTimer;
     var isCheckingPayment = false;
+    var manualRequestSubmitted = false;
+    var manualRequestRejected = false;
     var isDialogClosed = false;
     String? paymentStatusMessage;
 
@@ -2191,9 +2241,10 @@ class FloorPlanScreen extends StatelessWidget {
             }
           }
 
-          Future<void> checkPayment() async {
+          Future<void> checkManualStatus() async {
             if (isDialogClosed ||
                 isCheckingPayment ||
+                !manualRequestSubmitted ||
                 provider.isTableBookedOnDate(table.id, chosenDate)) {
               return;
             }
@@ -2201,18 +2252,18 @@ class FloorPlanScreen extends StatelessWidget {
             isCheckingPayment = true;
             if (context.mounted) setModalState(() {});
             try {
-              final paid = await PaymentVerificationConfig.checkPayment(
+              final status = await ManualPaymentConfig.checkStatus(
                 orderCode: orderCode,
-                amount: table.requiredDeposit,
               );
               if (isDialogClosed) return;
-              if (paid) {
+              if (status == 'approved') {
                 await handlePaymentSuccess();
-              } else {
-                paymentStatusMessage =
-                    'Chưa nhận được giao dịch có mã $orderCode. Đang tiếp tục kiểm tra...';
+              } else if (status == 'rejected') {
+                pollingTimer?.cancel();
+                manualRequestRejected = true;
+                paymentStatusMessage = 'Nhân viên chưa thể xác nhận khoản cọc. Vui lòng liên hệ quán.';
               }
-            } on PaymentVerificationException catch (error) {
+            } on ManualPaymentException catch (error) {
               paymentStatusMessage = error.message;
             } finally {
               isCheckingPayment = false;
@@ -2222,13 +2273,50 @@ class FloorPlanScreen extends StatelessWidget {
             }
           }
 
-          if (!isAlreadyBookedThatDay &&
-              PaymentVerificationConfig.apiBaseUrl.trim().isNotEmpty &&
-              pollingTimer == null) {
-            pollingTimer = Timer.periodic(
-              const Duration(seconds: 5),
-              (_) => unawaited(checkPayment()),
-            );
+          Future<void> requestManualApproval() async {
+            if (isDialogClosed ||
+                isCheckingPayment ||
+                manualRequestSubmitted ||
+                provider.isTableBookedOnDate(table.id, chosenDate)) {
+              return;
+            }
+
+            isCheckingPayment = true;
+            if (context.mounted) setModalState(() {});
+            try {
+              final status = await ManualPaymentConfig.submitRequest(
+                orderCode: orderCode,
+                amount: table.requiredDeposit,
+                tableId: table.id,
+                tableName: table.name,
+                tableZone: table.zone,
+                customerName: user.fullName,
+                phone: user.phone,
+                bookingDate: formattedDate,
+                bookingTime: formattedTime,
+              );
+              manualRequestSubmitted = true;
+              if (status == 'approved') {
+                await handlePaymentSuccess();
+              } else if (status == 'rejected') {
+                manualRequestRejected = true;
+                paymentStatusMessage = 'Nhân viên chưa thể xác nhận khoản cọc. Vui lòng liên hệ quán.';
+              } else {
+                paymentStatusMessage =
+                    'Đã gửi yêu cầu $orderCode. Vui lòng chờ nhân viên đối chiếu giao dịch.';
+                pollingTimer = Timer.periodic(
+                  const Duration(seconds: 5),
+                  (_) => unawaited(checkManualStatus()),
+                );
+              }
+            } on ManualPaymentException catch (error) {
+              paymentStatusMessage = error.message;
+            } finally {
+              isCheckingPayment = false;
+              if (context.mounted && !isDialogClosed) {
+                setModalState(() {});
+              }
+            }
           }
 
           return PopScope(
@@ -2645,10 +2733,12 @@ class FloorPlanScreen extends StatelessWidget {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      PaymentVerificationConfig.apiBaseUrl.trim().isEmpty
-                          ? 'Xác nhận thanh toán tự động chưa được cấu hình. Vui lòng liên hệ nhân viên.'
-                          : paymentStatusMessage ??
-                                'Đang chờ xác nhận giao dịch có nội dung $transferContent...',
+                      paymentStatusMessage ??
+                          (ManualPaymentConfig.apiBaseUrl.trim().isEmpty
+                              ? 'Backend chưa được cấu hình. Vui lòng liên hệ nhân viên để xác nhận cọc.'
+                              : manualRequestSubmitted
+                              ? 'Yêu cầu đã gửi. Nhân viên sẽ kiểm tra giao dịch có nội dung $transferContent.'
+                              : 'Sau khi chuyển khoản, gửi yêu cầu để nhân viên kiểm tra nội dung $transferContent và xác nhận cọc.'),
                       textAlign: TextAlign.center,
                       style: const TextStyle(
                         fontSize: 11,
@@ -2677,15 +2767,20 @@ class FloorPlanScreen extends StatelessWidget {
                       : const Icon(Icons.sync, size: 18),
                   label: Text(
                     isCheckingPayment
-                        ? 'Đang kiểm tra...'
-                        : 'Kiểm tra thanh toán',
+                        ? 'Đang gửi yêu cầu...'
+                        : manualRequestRejected
+                        ? 'Yêu cầu chưa được duyệt'
+                        : manualRequestSubmitted
+                        ? 'Đang chờ nhân viên duyệt'
+                        : 'Đã chuyển khoản • Gửi nhân viên',
                   ),
                   onPressed:
                       isAlreadyBookedThatDay ||
                           isCheckingPayment ||
-                          PaymentVerificationConfig.apiBaseUrl.trim().isEmpty
+                          manualRequestSubmitted ||
+                          ManualPaymentConfig.apiBaseUrl.trim().isEmpty
                       ? null
-                      : () => unawaited(checkPayment()),
+                      : () => unawaited(requestManualApproval()),
                 ),
               ],
             ),

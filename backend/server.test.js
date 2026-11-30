@@ -1,106 +1,118 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createPaymentServer, hasMatchingTransaction } from './server.js';
+import { createPaymentServer } from './server.js';
 
-test('matches only an incoming transaction with the reference and required amount', () => {
-  const transactions = [
-    { transaction_content: 'LV1010123456789ABCDEF', amount_in: 300000 },
-    { transaction_content: 'LV101FEDCBA9876543210', amount_in: 100000 },
-  ];
+const ORDER_CODE = 'LV1010123456789ABCDEF';
+const STAFF_TOKEN = 'staff-test-token';
 
-  assert.equal(
-    hasMatchingTransaction(transactions, 'LV1010123456789ABCDEF', 300000),
-    true,
-  );
-  assert.equal(
-    hasMatchingTransaction(transactions, 'LV101FEDCBA9876543210', 300000),
-    false,
-  );
-});
+function createRequest(overrides = {}) {
+  return {
+    orderCode: ORDER_CODE,
+    amount: 12_000,
+    tableId: 'BAR-L2',
+    tableName: 'L2',
+    tableZone: 'Bar Trái',
+    customerName: 'Demo Guest',
+    phone: '0900000000',
+    bookingDate: '01/12/2026',
+    bookingTime: '21:30',
+    ...overrides,
+  };
+}
 
-test('serves a paid status without exposing the upstream transaction', async (t) => {
-  let upstreamCalls = 0;
-  let server;
-  server = createPaymentServer({
-    env: {
-      SEPAY_API_TOKEN: 'test-token',
-      SEPAY_ACCOUNT_NUMBER: '4716072005',
-    },
-    fetchImpl: async (url, options) => {
-      upstreamCalls += 1;
-      assert.equal(url.searchParams.get('account_number'), '4716072005');
-      assert.equal(options.headers.Authorization, 'Bearer test-token');
-      return new Response(
-        JSON.stringify({
-          transactions: [
-            {
-              transaction_content: 'Thanh toan LV1010123456789ABCDEF',
-              amount_in: '300000',
-            },
-          ],
-        }),
-        { status: 200 },
-      );
-    },
-  });
-
+async function startServer(t, options = {}) {
+  const server = createPaymentServer(options);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
-
   const address = server.address();
-  const response = await fetch(
-    `http://127.0.0.1:${address.port}/api/payments/status?orderCode=LV1010123456789ABCDEF&amount=300000`,
-  );
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { paid: true });
-  assert.equal(upstreamCalls, 1);
-});
+  return `http://127.0.0.1:${address.port}`;
+}
 
-test('rejects invalid payment references before calling SePay', async (t) => {
-  let upstreamCalls = 0;
-  let server;
-  server = createPaymentServer({
-    env: {
-      SEPAY_API_TOKEN: 'test-token',
-      SEPAY_ACCOUNT_NUMBER: '4716072005',
-    },
-    fetchImpl: async () => {
-      upstreamCalls += 1;
-      throw new Error('Should not be called for invalid input.');
-    },
+test('creates a pending request and returns its status without staff approval', async (t) => {
+  const baseUrl = await startServer(t, {
+    env: { MANUAL_APPROVAL_TOKEN: STAFF_TOKEN },
   });
 
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const created = await fetch(`${baseUrl}/api/manual-payments`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(createRequest()),
+  });
+  assert.equal(created.status, 201);
+  assert.deepEqual(await created.json(), { status: 'pending' });
 
-  const address = server.address();
-  const response = await fetch(
-    `http://127.0.0.1:${address.port}/api/payments/status?orderCode=invalid&amount=300000`,
+  const status = await fetch(
+    `${baseUrl}/api/manual-payments/status?orderCode=${ORDER_CODE}`,
   );
-  assert.equal(response.status, 400);
-  assert.equal(upstreamCalls, 0);
+  assert.equal(status.status, 200);
+  assert.deepEqual(await status.json(), { status: 'pending' });
 });
 
-test('does not call SePay when the server token is missing', async (t) => {
-  let upstreamCalls = 0;
-  const server = createPaymentServer({
-    env: {},
-    fetchImpl: async () => {
-      upstreamCalls += 1;
-      throw new Error('Should not be called without server credentials.');
-    },
+test('only an authorized staff member can approve a pending request', async (t) => {
+  const baseUrl = await startServer(t, {
+    env: { MANUAL_APPROVAL_TOKEN: STAFF_TOKEN },
+  });
+  await fetch(`${baseUrl}/api/manual-payments`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(createRequest()),
   });
 
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-
-  const address = server.address();
-  const response = await fetch(
-    `http://127.0.0.1:${address.port}/api/payments/status?orderCode=LV1010123456789ABCDEF&amount=300000`,
+  const unauthorized = await fetch(
+    `${baseUrl}/api/admin/manual-payments/${ORDER_CODE}/approve`,
+    { method: 'POST' },
   );
+  assert.equal(unauthorized.status, 401);
+
+  const list = await fetch(`${baseUrl}/api/admin/manual-payments`, {
+    headers: { Authorization: `Bearer ${STAFF_TOKEN}` },
+  });
+  assert.equal(list.status, 200);
+  const { requests } = await list.json();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].orderCode, ORDER_CODE);
+  assert.equal(requests[0].amount, 12_000);
+
+  const approved = await fetch(
+    `${baseUrl}/api/admin/manual-payments/${ORDER_CODE}/approve`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${STAFF_TOKEN}` },
+    },
+  );
+  assert.equal(approved.status, 200);
+  assert.deepEqual(await approved.json(), { status: 'approved' });
+
+  const status = await fetch(
+    `${baseUrl}/api/manual-payments/status?orderCode=${ORDER_CODE}`,
+  );
+  assert.deepEqual(await status.json(), { status: 'approved' });
+});
+
+test('rejects invalid requests and unknown status codes', async (t) => {
+  const baseUrl = await startServer(t, {
+    env: { MANUAL_APPROVAL_TOKEN: STAFF_TOKEN },
+  });
+
+  const invalidRequest = await fetch(`${baseUrl}/api/manual-payments`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(createRequest({ amount: -1 })),
+  });
+  assert.equal(invalidRequest.status, 400);
+
+  const unknownStatus = await fetch(
+    `${baseUrl}/api/manual-payments/status?orderCode=${ORDER_CODE}`,
+  );
+  assert.equal(unknownStatus.status, 404);
+});
+
+test('does not expose the staff queue when approval is not configured', async (t) => {
+  const baseUrl = await startServer(t, { env: {} });
+
+  const response = await fetch(`${baseUrl}/api/admin/manual-payments`);
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), {
-    error: 'Payment verification is not configured on the server.',
+    error: 'Manual approval is not configured on the server.',
   });
-  assert.equal(upstreamCalls, 0);
 });
