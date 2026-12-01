@@ -85,11 +85,13 @@ The shared bill API requires the Supabase schema and server-only credentials:
    service after setting them. Keep `DEMO_PRICE_DISCOUNT_PERCENT` aligned with
    the Flutter build; it currently defaults to `95`.
 4. Sign in to the app's staff area with the manager account. The manager can
-   add menu items and create staff/manager accounts. Staff can look up a
-   booking using its `LV101...` reference, record served items, and record
-   cash settlement. Customers can open **Xem bill & thanh toán còn lại** on a
-   newly created ticket; MB/SePay payments are verified by the backend. Table
-   swaps and cancellations for new cloud-synced tickets are also synchronized.
+   add and edit menu items and create staff/manager accounts. Menu edits apply
+   to future orders; items already recorded on a bill keep their original price.
+   Staff can look up a booking by entering its `LV101...` reference or scanning
+   the QR code on the customer's ticket, then record served items and cash
+   settlement. Customers can open **Xem bill & thanh toán còn lại** on a newly
+   created ticket; MB/SePay payments are verified by the backend. Table swaps
+   and cancellations for new cloud-synced tickets are also synchronized.
 
 Only bookings created after this schema and backend are configured are synced
 to the shared bill. Existing Hive-only tickets are not migrated automatically.

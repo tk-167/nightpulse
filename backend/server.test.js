@@ -135,6 +135,124 @@ test('requires a staff access token before exposing staff data', async (t) => {
   });
 });
 
+test('allows managers to edit menu items but blocks regular staff', async (t) => {
+  const menuItemId = '123e4567-e89b-12d3-a456-426614174000';
+  let role = 'manager';
+  let updateCalls = 0;
+  const baseUrl = await startServer(t, {
+    env: {
+      SUPABASE_URL: 'https://project.supabase.test',
+      SUPABASE_ANON_KEY: 'public-key',
+      SUPABASE_SERVICE_ROLE_KEY: 'server-only-key',
+    },
+    fetchImpl: async (url, options) => {
+      if (url.pathname === '/auth/v1/user') {
+        return new Response(JSON.stringify({ id: 'staff-user-id' }), {
+          status: 200,
+        });
+      }
+      if (url.pathname === '/rest/v1/staff_profiles') {
+        return new Response(
+          JSON.stringify([{
+            user_id: 'staff-user-id',
+            full_name: 'Test Staff',
+            role,
+            is_active: true,
+          }]),
+          { status: 200 },
+        );
+      }
+      if (
+        url.pathname === '/rest/v1/menu_items' &&
+        options.method === 'PATCH'
+      ) {
+        updateCalls += 1;
+        assert.equal(url.searchParams.get('id'), `eq.${menuItemId}`);
+        assert.equal(options.headers.Authorization, 'Bearer server-only-key');
+        assert.deepEqual(JSON.parse(options.body), {
+          name: 'Updated Dish',
+          category: 'Đồ ăn',
+          unit_price: 125000,
+        });
+        return new Response(JSON.stringify([{
+          id: menuItemId,
+          name: 'Updated Dish',
+          category: 'Đồ ăn',
+          unit_price: 125000,
+          is_active: true,
+        }]), { status: 200 });
+      }
+      throw new Error(`Unexpected upstream request: ${url}`);
+    },
+  });
+
+  const request = () => fetch(`${baseUrl}/api/staff/menu/${menuItemId}`, {
+    method: 'PATCH',
+    headers: {
+      Authorization: 'Bearer test-access-token',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      name: 'Updated Dish',
+      category: 'Đồ ăn',
+      unitPrice: 125000,
+    }),
+  });
+
+  const managerResponse = await request();
+  assert.equal(managerResponse.status, 200);
+  assert.equal((await managerResponse.json()).item.name, 'Updated Dish');
+
+  role = 'staff';
+  const staffResponse = await request();
+  assert.equal(staffResponse.status, 403);
+  assert.equal(updateCalls, 1);
+});
+
+test('returns both catalog and discounted menu prices for manager editing', async (t) => {
+  const baseUrl = await startServer(t, {
+    env: {
+      SUPABASE_URL: 'https://project.supabase.test',
+      SUPABASE_ANON_KEY: 'public-key',
+      SUPABASE_SERVICE_ROLE_KEY: 'server-only-key',
+      DEMO_PRICE_DISCOUNT_PERCENT: '95',
+    },
+    fetchImpl: async (url) => {
+      if (url.pathname === '/auth/v1/user') {
+        return new Response(JSON.stringify({ id: 'manager-user-id' }), {
+          status: 200,
+        });
+      }
+      if (url.pathname === '/rest/v1/staff_profiles') {
+        return new Response(JSON.stringify([{
+          user_id: 'manager-user-id',
+          full_name: 'Test Manager',
+          role: 'manager',
+          is_active: true,
+        }]), { status: 200 });
+      }
+      if (url.pathname === '/rest/v1/menu_items') {
+        return new Response(JSON.stringify([{
+          id: '123e4567-e89b-12d3-a456-426614174000',
+          name: 'Dish',
+          category: 'Đồ ăn',
+          unit_price: 100000,
+          is_active: true,
+        }]), { status: 200 });
+      }
+      throw new Error(`Unexpected upstream request: ${url}`);
+    },
+  });
+
+  const response = await fetch(`${baseUrl}/api/staff/menu`, {
+    headers: { Authorization: 'Bearer test-access-token' },
+  });
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.menu[0].catalog_unit_price, 100000);
+  assert.equal(data.menu[0].unit_price, 5000);
+});
+
 test('does not reveal a customer bill without its private booking token', async (t) => {
   const baseUrl = await startServer(t, { env: {} });
 

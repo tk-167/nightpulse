@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 
 const _billingSurface = Color(0xFF131A22);
 const _billingCyan = Color(0xFF00E5FF);
@@ -42,6 +43,20 @@ class BillingApi {
   static bool supportsCloudBooking(String orderCode) =>
       _bookingReferencePattern.hasMatch(orderCode);
 
+  static String? extractOrderCodeFromQr(String rawValue) {
+    final value = rawValue.trim();
+    final parts = value.split('|');
+    final candidate = parts.length == 1
+        ? value
+        : parts.length == 6 &&
+              parts[0].toUpperCase() == 'NIGHTRESERVE' &&
+              parts[1].toUpperCase() == 'LASVEGAS101'
+        ? parts.last
+        : '';
+    final orderCode = candidate.trim().toUpperCase();
+    return supportsCloudBooking(orderCode) ? orderCode : null;
+  }
+
   static String generateCustomerToken() {
     final random = Random.secure();
     return List<String>.generate(
@@ -76,13 +91,20 @@ class BillingApi {
       headers['Content-Type'] = 'application/json';
     }
     final uri = _backendUri(path);
-    final response = method == 'POST'
-        ? await _client
-              .post(uri, headers: headers, body: jsonEncode(body))
-              .timeout(const Duration(seconds: 12))
-        : await _client
-              .get(uri, headers: headers)
-              .timeout(const Duration(seconds: 12));
+    final response = switch (method) {
+      'POST' =>
+        await _client
+            .post(uri, headers: headers, body: jsonEncode(body))
+            .timeout(const Duration(seconds: 12)),
+      'PATCH' =>
+        await _client
+            .patch(uri, headers: headers, body: jsonEncode(body))
+            .timeout(const Duration(seconds: 12)),
+      _ =>
+        await _client
+            .get(uri, headers: headers)
+            .timeout(const Duration(seconds: 12)),
+    };
     return _decodeResponse(response);
   }
 
@@ -259,6 +281,25 @@ class BillingApi {
     await _backendRequest(
       '/api/staff/menu',
       method: 'POST',
+      accessToken: accessToken,
+      body: {
+        'name': name.trim(),
+        'category': category.trim(),
+        'unitPrice': unitPrice,
+      },
+    );
+  }
+
+  Future<void> updateMenuItem({
+    required String accessToken,
+    required String id,
+    required String name,
+    required String category,
+    required int unitPrice,
+  }) async {
+    await _backendRequest(
+      '/api/staff/menu/${Uri.encodeComponent(id)}',
+      method: 'PATCH',
       accessToken: accessToken,
       body: {
         'name': name.trim(),
@@ -537,6 +578,15 @@ class _StaffDashboardScreenState extends State<StaffDashboardScreen> {
     }
   }
 
+  Future<void> _scanBookingQr() async {
+    final orderCode = await Navigator.of(context).push<String>(
+      MaterialPageRoute<String>(builder: (_) => const BookingQrScannerScreen()),
+    );
+    if (!mounted || orderCode == null) return;
+    _orderCodeController.text = orderCode;
+    await _loadBill();
+  }
+
   Future<void> _addItem() async {
     final id = _selectedMenuId;
     final bill = _bill;
@@ -627,65 +677,138 @@ class _StaffDashboardScreenState extends State<StaffDashboardScreen> {
     }
   }
 
-  Future<void> _createMenuItem() async {
-    final name = TextEditingController();
-    final category = TextEditingController(text: 'Đồ uống');
-    final price = TextEditingController();
-    final saved = await showDialog<bool>(
+  Future<void> _createMenuItem() => _showMenuItemDialog();
+
+  Future<void> _manageMenuItems() async {
+    if (_menu.isEmpty) await _loadMenu();
+    if (!mounted) return;
+    if (_menu.isEmpty) {
+      _showMessage('Chưa có món nào trong danh mục.', isError: true);
+      return;
+    }
+
+    final item = await showDialog<Map<String, dynamic>>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Thêm món vào danh mục'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: name,
-              decoration: const InputDecoration(labelText: 'Tên món'),
-            ),
-            TextField(
-              controller: category,
-              decoration: const InputDecoration(labelText: 'Danh mục'),
-            ),
-            TextField(
-              controller: price,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Giá (đ)'),
-            ),
-          ],
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Chọn món cần sửa'),
+        content: SizedBox(
+          width: double.maxFinite,
+          height: 340,
+          child: ListView(
+            children: _menu.map((menuItem) {
+              final catalogPrice =
+                  (menuItem['catalog_unit_price'] as num?)?.toInt() ??
+                  (menuItem['unit_price'] as num).toInt();
+              final billPrice = (menuItem['unit_price'] as num).toInt();
+              final priceDescription = catalogPrice == billPrice
+                  ? _money(catalogPrice)
+                  : 'Gốc ${_money(catalogPrice)} • demo ${_money(billPrice)}';
+              return ListTile(
+                title: Text(menuItem['name'] as String),
+                subtitle: Text('${menuItem['category']} • $priceDescription'),
+                trailing: const Icon(Icons.edit_outlined),
+                onTap: () => Navigator.pop(dialogContext, menuItem),
+              );
+            }).toList(),
+          ),
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Hủy'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Lưu'),
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Đóng'),
           ),
         ],
       ),
     );
-    if (saved != true) return;
-    final unitPrice = int.tryParse(price.text);
-    if (name.text.trim().isEmpty || unitPrice == null || unitPrice < 0) {
-      _showMessage('Tên món hoặc giá không hợp lệ.', isError: true);
-      return;
-    }
+    if (item != null && mounted) await _showMenuItemDialog(item: item);
+  }
+
+  Future<void> _showMenuItemDialog({Map<String, dynamic>? item}) async {
+    final name = TextEditingController(text: item?['name'] as String? ?? '');
+    final category = TextEditingController(
+      text: item?['category'] as String? ?? 'Đồ uống',
+    );
+    final initialPrice =
+        (item?['catalog_unit_price'] as num?)?.toInt() ??
+        (item?['unit_price'] as num?)?.toInt();
+    final price = TextEditingController(text: initialPrice?.toString() ?? '');
+
     try {
-      await widget.api.createMenuItem(
-        accessToken: widget.accessToken,
-        name: name.text,
-        category: category.text,
-        unitPrice: unitPrice,
+      final saved = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(item == null ? 'Thêm món vào danh mục' : 'Sửa món'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: name,
+                  decoration: const InputDecoration(labelText: 'Tên món'),
+                ),
+                TextField(
+                  controller: category,
+                  decoration: const InputDecoration(labelText: 'Danh mục'),
+                ),
+                TextField(
+                  controller: price,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: 'Giá gốc (đ)'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Hủy'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Lưu'),
+            ),
+          ],
+        ),
       );
+      if (saved != true) return;
+
+      final unitPrice = int.tryParse(price.text.trim());
+      if (name.text.trim().isEmpty || unitPrice == null || unitPrice < 0) {
+        _showMessage('Tên món hoặc giá không hợp lệ.', isError: true);
+        return;
+      }
+
+      final itemId = item?['id'] as String?;
+      if (itemId == null) {
+        await widget.api.createMenuItem(
+          accessToken: widget.accessToken,
+          name: name.text,
+          category: category.text,
+          unitPrice: unitPrice,
+        );
+      } else {
+        await widget.api.updateMenuItem(
+          accessToken: widget.accessToken,
+          id: itemId,
+          name: name.text,
+          category: category.text,
+          unitPrice: unitPrice,
+        );
+      }
       await _loadMenu();
-      _showMessage('Đã thêm món.');
+      _showMessage(itemId == null ? 'Đã thêm món.' : 'Đã cập nhật món.');
     } on BillingException catch (error) {
       _showMessage(error.message, isError: true);
     } on TimeoutException {
       _showMessage('Kết nối quá thời gian khi lưu món.', isError: true);
     } on http.ClientException {
       _showMessage('Không thể kết nối để lưu món.', isError: true);
+    } on FormatException {
+      _showMessage('Dữ liệu món ăn trả về không hợp lệ.', isError: true);
+    } finally {
+      name.dispose();
+      category.dispose();
+      price.dispose();
     }
   }
 
@@ -799,6 +922,12 @@ class _StaffDashboardScreenState extends State<StaffDashboardScreen> {
             onPressed: _createMenuItem,
             icon: const Icon(Icons.add_shopping_cart),
           ),
+        if (_isManager)
+          IconButton(
+            tooltip: 'Sửa món trong danh mục',
+            onPressed: _manageMenuItems,
+            icon: const Icon(Icons.edit_note),
+          ),
         IconButton(
           tooltip: 'Đăng xuất',
           onPressed: () => Navigator.of(context).pushReplacement(
@@ -842,6 +971,12 @@ class _StaffDashboardScreenState extends State<StaffDashboardScreen> {
                       ),
                     ),
                     const SizedBox(width: 8),
+                    IconButton.filledTonal(
+                      tooltip: 'Quét QR vé khách',
+                      onPressed: _isLoading ? null : _scanBookingQr,
+                      icon: const Icon(Icons.qr_code_scanner),
+                    ),
+                    const SizedBox(width: 4),
                     IconButton.filled(
                       onPressed: _isLoading ? null : _loadBill,
                       icon: const Icon(Icons.search),
@@ -1014,6 +1149,60 @@ class _StaffDashboardScreenState extends State<StaffDashboardScreen> {
           ],
         ),
       );
+}
+
+class BookingQrScannerScreen extends StatefulWidget {
+  const BookingQrScannerScreen({super.key});
+
+  @override
+  State<BookingQrScannerScreen> createState() => _BookingQrScannerScreenState();
+}
+
+class _BookingQrScannerScreenState extends State<BookingQrScannerScreen> {
+  bool _hasReturnedResult = false;
+
+  void _onDetect(BarcodeCapture capture) {
+    if (_hasReturnedResult) return;
+    for (final barcode in capture.barcodes) {
+      final orderCode = BillingApi.extractOrderCodeFromQr(
+        barcode.rawValue ?? '',
+      );
+      if (orderCode == null) continue;
+      _hasReturnedResult = true;
+      Navigator.of(context).pop(orderCode);
+      return;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Quét QR vé đặt bàn')),
+    body: Stack(
+      fit: StackFit.expand,
+      children: [
+        MobileScanner(onDetect: _onDetect),
+        Positioned(
+          left: 16,
+          right: 16,
+          bottom: 24,
+          child: SafeArea(
+            child: Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.72),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Text(
+                'Đưa QR trên vé khách vào khung hình. Có thể nhập mã vé thủ công nếu không quét được.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white),
+              ),
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 class CustomerBillScreen extends StatefulWidget {

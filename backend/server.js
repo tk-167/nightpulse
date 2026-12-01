@@ -776,8 +776,11 @@ export function createPaymentServer({
     }
 
     if (pathname.startsWith('/api/staff/')) {
-      const managerOnly = method === 'POST' &&
-        (pathname === '/api/staff/menu' || pathname === '/api/staff/users');
+      const menuItemId = pathname.match(/^\/api\/staff\/menu\/([^/]+)$/)?.[1];
+      const managerOnly =
+        (method === 'POST' &&
+          (pathname === '/api/staff/menu' || pathname === '/api/staff/users')) ||
+        (method === 'PATCH' && menuItemId !== undefined);
       const { user, profile } = await authenticateStaff(request, managerOnly);
       if (method === 'GET' && pathname === '/api/staff/menu') {
         const menu = await supabaseRest('menu_items', {
@@ -790,6 +793,7 @@ export function createPaymentServer({
         sendJson(response, 200, {
           menu: (menu || []).map((item) => ({
             ...item,
+            catalog_unit_price: Number(item.unit_price),
             unit_price: applyDemoPriceDiscount(Number(item.unit_price)),
           })),
           staff: profile,
@@ -804,6 +808,27 @@ export function createPaymentServer({
           prefer: 'return=representation',
         });
         sendJson(response, 201, { item: rows?.[0] });
+        return true;
+      }
+      if (method === 'PATCH' && menuItemId !== undefined) {
+        if (
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+            menuItemId,
+          )
+        ) {
+          throw new ApiError(400, 'Invalid menu item ID.');
+        }
+        const body = validateMenuItem(await readJsonBody(request));
+        const rows = await supabaseRest('menu_items', {
+          method: 'PATCH',
+          query: { id: `eq.${menuItemId}` },
+          body,
+          prefer: 'return=representation',
+        });
+        if (!rows?.length) {
+          throw new ApiError(404, 'Menu item not found.');
+        }
+        sendJson(response, 200, { item: rows[0] });
         return true;
       }
       if (method === 'POST' && pathname === '/api/staff/users') {
