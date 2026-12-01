@@ -44,6 +44,7 @@ dependencies:
   intl: any
   url_launcher: ^6.3.1
   http: ^1.2.2
+  crypto: ^3.0.5
 dev_dependencies:
   flutter_test:
     sdk: flutter

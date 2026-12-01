@@ -1,14 +1,19 @@
-# NightPulse manual deposit approval
+# NightPulse SePay payment verification
 
-The app no longer confirms deposits automatically. A customer submits a
-pending request; staff checks the Techcombank transaction and approves or
-rejects it in the protected staff page. Never put the staff token in Flutter,
-`--dart-define`, or an APK.
+The Flutter app creates a VietQR payment for the selected deposit and polls
+this Node.js service. The service checks incoming SePay transactions for the
+order reference and expected amount. Keep `SEPAY_API_TOKEN` on the server;
+never put it in Flutter source, `--dart-define`, or an APK.
+
+The configured receiving account is MB, `0905278153`, beneficiary
+`NGO TUAN KIET`.
 
 ## Run locally
 
 1. Use Node.js 20 or newer.
-2. Copy `.env.example` to `.env` and set a private `MANUAL_APPROVAL_TOKEN`.
+2. Copy `.env.example` to `.env` only if you do not already have a local
+   `.env`; keep the token private and set `SEPAY_API_TOKEN` to a newly rotated
+   SePay API token.
 3. Start the server from `backend`:
 
    ```powershell
@@ -25,39 +30,70 @@ rejects it in the protected staff page. Never put the staff token in Flutter,
 
 ## Deploy on Render
 
-1. Push the project and create/update the Render Blueprint from `render.yaml`.
-2. In the service's **Environment**, set `MANUAL_APPROVAL_TOKEN` to a new,
-   random secret. Generate one locally with:
-
-   ```powershell
-   node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
-   ```
-
-   Paste it only into Render. Do not send it in chat or commit it.
-3. Deploy the service and check `https://YOUR-SERVICE.onrender.com/health`.
-4. Staff opens `https://YOUR-SERVICE.onrender.com/admin`, enters the token,
-   and loads pending requests.
-5. Run the app over USB with the public HTTPS backend:
+1. Push the updated project and deploy the Blueprint from `render.yaml`.
+2. In Render **Environment**, set `SEPAY_API_TOKEN` to a new SePay API token.
+   The account number is configured as `0905278153`. Keep the token out of
+   source control and the Flutter build.
+3. Confirm the MB account is linked and transaction history is available to
+   the SePay API. Redeploy after changing environment variables.
+4. Check `https://YOUR-SERVICE.onrender.com/health`, then run Flutter on the
+   phone with the public HTTPS backend:
 
    ```powershell
    flutter run -d N1AIGF003749JPV "--dart-define=PAYMENT_API_BASE_URL=https://YOUR-SERVICE.onrender.com"
    ```
 
-The customer taps **Đã chuyển khoản • Gửi nhân viên**. Staff compares the
-displayed order code and required amount with the incoming transaction in the
-bank app, then approves it. The app creates the local ticket after it receives
-the approval.
+The app's order reference is shown as the transfer content. The backend returns
+only `{ "paid": true|false }`; it does not expose transaction details or the
+SePay token. It reads the latest 15 transactions for the configured account
+and requires a matching reference and incoming amount at least equal to the
+deposit. It supports `/api/payments/status` for current apps and `/api/payments/verify`
+for older app builds. If it returns `paid: false`, verify the account connection,
+API permissions, transfer content, and amount in SePay.
 
-## Demo limitations
+The free Render plan may sleep while idle, so the first verification after
+inactivity can take longer. Customer tickets continue to be stored in Hive;
+new, verified bookings are also synchronized to Supabase when the staff-billing
+configuration below has been completed.
 
-Pending requests and decisions are held in server memory. A Render restart,
-redeploy, or sleep that restarts the process clears the queue. Keep the app
-open while staff approves the request. This is a demo workflow, not durable
-production payment infrastructure; production use needs persistent storage,
-staff identity/access management, and booking synchronization.
+The app currently defaults `DEMO_PRICE_DISCOUNT_PERCENT` to `95`; set it to `0`
+in both Render and the Flutter `--dart-define`, then rebuild, before accepting
+real payments. The backend applies that same configured demo discount to staff
+menu prices. Run backend tests with `node --test` from `backend`.
 
-The booking store remains local Hive and does not synchronize reservations
-between devices. `ClubTable.demoDiscountPercent` is currently `90`; change it
-back to `0` after testing.
+## Staff orders and customer bills
 
-Run backend tests with `node --test` from `backend`.
+The shared bill API requires the Supabase schema and server-only credentials:
+
+1. In Supabase SQL Editor, run
+   `supabase/migrations/20261201000000_staff_billing.sql` from the repository.
+2. Create the first manager in Supabase **Authentication → Users**. Then add
+   the manager profile in SQL Editor, replacing the email and display name:
+
+   ```sql
+   insert into public.staff_profiles (user_id, full_name, role)
+   select id, 'Manager Las Vegas 101', 'manager'
+   from auth.users
+   where email = 'manager@example.com'
+   on conflict (user_id) do update
+   set full_name = excluded.full_name, role = excluded.role, is_active = true;
+   ```
+
+3. In Render **Environment**, set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and
+   `SUPABASE_SERVICE_ROLE_KEY`. The service-role key must remain only on
+   Render; never add it to Flutter, `--dart-define`, or an APK. Redeploy the
+   service after setting them. Keep `DEMO_PRICE_DISCOUNT_PERCENT` aligned with
+   the Flutter build; it currently defaults to `95`.
+4. Sign in to the app's staff area with the manager account. The manager can
+   add menu items and create staff/manager accounts. Staff can look up a
+   booking using its `LV101...` reference, record served items, and record
+   cash settlement. Customers can open **Xem bill & thanh toán còn lại** on a
+   newly created ticket; MB/SePay payments are verified by the backend. Table
+   swaps and cancellations for new cloud-synced tickets are also synchronized.
+
+Only bookings created after this schema and backend are configured are synced
+to the shared bill. Existing Hive-only tickets are not migrated automatically.
+If the deposit exceeds the final bill, the app displays the surplus for manual
+settlement and does not issue an automatic refund. The customer's bill access
+token is stored with that ticket in Hive, so protect access to the customer's
+unlocked device.

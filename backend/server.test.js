@@ -1,24 +1,9 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { createPaymentServer } from './server.js';
+import { createPaymentServer, hasMatchingTransaction } from './server.js';
 
 const ORDER_CODE = 'LV1010123456789ABCDEF';
-const STAFF_TOKEN = 'staff-test-token';
-
-function createRequest(overrides = {}) {
-  return {
-    orderCode: ORDER_CODE,
-    amount: 12_000,
-    tableId: 'BAR-L2',
-    tableName: 'L2',
-    tableZone: 'Bar Trái',
-    customerName: 'Demo Guest',
-    phone: '0900000000',
-    bookingDate: '01/12/2026',
-    bookingTime: '21:30',
-    ...overrides,
-  };
-}
 
 async function startServer(t, options = {}) {
   const server = createPaymentServer(options);
@@ -28,91 +13,249 @@ async function startServer(t, options = {}) {
   return `http://127.0.0.1:${address.port}`;
 }
 
-test('creates a pending request and returns its status without staff approval', async (t) => {
-  const baseUrl = await startServer(t, {
-    env: { MANUAL_APPROVAL_TOKEN: STAFF_TOKEN },
-  });
+test('matches only an incoming transaction with the reference and required amount', () => {
+  const transactions = [
+    { transaction_content: `Thanh toan ${ORDER_CODE}`, amount_in: '12000' },
+    { transaction_content: 'Different reference', amount_in: 100000 },
+  ];
 
-  const created = await fetch(`${baseUrl}/api/manual-payments`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(createRequest()),
-  });
-  assert.equal(created.status, 201);
-  assert.deepEqual(await created.json(), { status: 'pending' });
-
-  const status = await fetch(
-    `${baseUrl}/api/manual-payments/status?orderCode=${ORDER_CODE}`,
-  );
-  assert.equal(status.status, 200);
-  assert.deepEqual(await status.json(), { status: 'pending' });
+  assert.equal(hasMatchingTransaction(transactions, ORDER_CODE, 12000), true);
+  assert.equal(hasMatchingTransaction(transactions, ORDER_CODE, 12001), false);
+  assert.equal(hasMatchingTransaction(transactions, 'LV101FEDCBA9876543210', 1), false);
 });
 
-test('only an authorized staff member can approve a pending request', async (t) => {
+test('returns only the payment status and queries the configured SePay account', async (t) => {
+  let upstreamCalls = 0;
   const baseUrl = await startServer(t, {
-    env: { MANUAL_APPROVAL_TOKEN: STAFF_TOKEN },
-  });
-  await fetch(`${baseUrl}/api/manual-payments`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(createRequest()),
-  });
-
-  const unauthorized = await fetch(
-    `${baseUrl}/api/admin/manual-payments/${ORDER_CODE}/approve`,
-    { method: 'POST' },
-  );
-  assert.equal(unauthorized.status, 401);
-
-  const list = await fetch(`${baseUrl}/api/admin/manual-payments`, {
-    headers: { Authorization: `Bearer ${STAFF_TOKEN}` },
-  });
-  assert.equal(list.status, 200);
-  const { requests } = await list.json();
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0].orderCode, ORDER_CODE);
-  assert.equal(requests[0].amount, 12_000);
-
-  const approved = await fetch(
-    `${baseUrl}/api/admin/manual-payments/${ORDER_CODE}/approve`,
-    {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${STAFF_TOKEN}` },
+    env: {
+      SEPAY_API_TOKEN: 'test-token',
+      SEPAY_ACCOUNT_NUMBER: '0905278153',
     },
-  );
-  assert.equal(approved.status, 200);
-  assert.deepEqual(await approved.json(), { status: 'approved' });
+    fetchImpl: async (url, options) => {
+      upstreamCalls += 1;
+      assert.equal(url.searchParams.get('account_number'), '0905278153');
+      assert.equal(url.searchParams.get('limit'), '15');
+      assert.equal(options.headers.Authorization, 'Bearer test-token');
+      return new Response(
+        JSON.stringify({
+          transactions: [
+            {
+              transaction_content: `Thanh toan ${ORDER_CODE}`,
+              amount_in: '12000',
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    },
+  });
 
-  const status = await fetch(
-    `${baseUrl}/api/manual-payments/status?orderCode=${ORDER_CODE}`,
+  const response = await fetch(
+    `${baseUrl}/api/payments/status?orderCode=${ORDER_CODE}&amount=12000`,
   );
-  assert.deepEqual(await status.json(), { status: 'approved' });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { paid: true });
+  assert.equal(upstreamCalls, 1);
 });
 
-test('rejects invalid requests and unknown status codes', async (t) => {
+test('supports the legacy app route and order code for an active payment dialog', async (t) => {
+  const legacyOrderCode = 'LV101VIP014321';
   const baseUrl = await startServer(t, {
-    env: { MANUAL_APPROVAL_TOKEN: STAFF_TOKEN },
+    env: {
+      SEPAY_API_TOKEN: 'test-token',
+      SEPAY_ACCOUNT_NUMBER: '0905278153',
+    },
+    fetchImpl: async () => new Response(
+      JSON.stringify({
+        transactions: [
+          {
+            transaction_content: `Thanh toan ${legacyOrderCode}`,
+            amount_in: '12000',
+          },
+        ],
+      }),
+      { status: 200 },
+    ),
   });
 
-  const invalidRequest = await fetch(`${baseUrl}/api/manual-payments`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(createRequest({ amount: -1 })),
-  });
-  assert.equal(invalidRequest.status, 400);
-
-  const unknownStatus = await fetch(
-    `${baseUrl}/api/manual-payments/status?orderCode=${ORDER_CODE}`,
+  const response = await fetch(
+    `${baseUrl}/api/payments/verify?orderCode=${legacyOrderCode}&expectedAmount=12000&accountNumber=0905278153`,
   );
-  assert.equal(unknownStatus.status, 404);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { paid: true });
 });
 
-test('does not expose the staff queue when approval is not configured', async (t) => {
-  const baseUrl = await startServer(t, { env: {} });
+test('rejects invalid payment references before calling SePay', async (t) => {
+  let upstreamCalls = 0;
+  const baseUrl = await startServer(t, {
+    env: {
+      SEPAY_API_TOKEN: 'test-token',
+      SEPAY_ACCOUNT_NUMBER: '0905278153',
+    },
+    fetchImpl: async () => {
+      upstreamCalls += 1;
+      throw new Error('Should not be called for invalid input.');
+    },
+  });
 
-  const response = await fetch(`${baseUrl}/api/admin/manual-payments`);
+  const response = await fetch(
+    `${baseUrl}/api/payments/status?orderCode=invalid&amount=12000`,
+  );
+  assert.equal(response.status, 400);
+  assert.equal(upstreamCalls, 0);
+});
+
+test('does not call SePay when the server token is missing', async (t) => {
+  let upstreamCalls = 0;
+  const baseUrl = await startServer(t, {
+    env: {},
+    fetchImpl: async () => {
+      upstreamCalls += 1;
+      throw new Error('Should not be called without server credentials.');
+    },
+  });
+
+  const response = await fetch(
+    `${baseUrl}/api/payments/status?orderCode=${ORDER_CODE}&amount=12000`,
+  );
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), {
-    error: 'Manual approval is not configured on the server.',
+    error: 'Payment verification is not configured on the server.',
+  });
+  assert.equal(upstreamCalls, 0);
+});
+
+test('requires a staff access token before exposing staff data', async (t) => {
+  const baseUrl = await startServer(t, { env: {} });
+
+  const response = await fetch(`${baseUrl}/api/staff/menu`);
+  assert.equal(response.status, 401);
+  assert.deepEqual(await response.json(), {
+    error: 'Please sign in with a staff account.',
+  });
+});
+
+test('does not reveal a customer bill without its private booking token', async (t) => {
+  const baseUrl = await startServer(t, { env: {} });
+
+  const response = await fetch(
+    `${baseUrl}/api/customer/bills/${ORDER_CODE}`,
+  );
+  assert.equal(response.status, 404);
+  assert.deepEqual(await response.json(), { error: 'Bill not found.' });
+});
+
+test('syncs a booking only after the backend confirms its deposit', async (t) => {
+  const accessToken = 'a'.repeat(64);
+  const calls = [];
+  const baseUrl = await startServer(t, {
+    env: {
+      SEPAY_API_TOKEN: 'test-token',
+      SEPAY_ACCOUNT_NUMBER: '0905278153',
+      SEPAY_API_URL: 'https://sepay.test/transactions',
+      SUPABASE_URL: 'https://project.supabase.test',
+      SUPABASE_ANON_KEY: 'public-key',
+      SUPABASE_SERVICE_ROLE_KEY: 'server-only-key',
+    },
+    fetchImpl: async (url, options) => {
+      calls.push({ url: String(url), options });
+      if (String(url).startsWith('https://sepay.test/')) {
+        return new Response(
+          JSON.stringify({
+            transactions: [
+              {
+                transaction_content: `Thanh toan ${ORDER_CODE}`,
+                amount_in: '150000',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (String(url).includes('/rest/v1/club_tables?')) {
+        return new Response(
+          JSON.stringify([
+            { table_id: 'VIP-01', table_name: 'VIP 01', zone: 'VIP' },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (String(url).includes('/rest/v1/club_bookings?')) {
+        return new Response('[]', { status: 200 });
+      }
+      if (String(url).includes('/rest/v1/club_bookings')) {
+        assert.equal(
+          options.headers.Authorization,
+          'Bearer server-only-key',
+        );
+        return new Response(null, { status: 201 });
+      }
+      throw new Error(`Unexpected upstream request: ${url}`);
+    },
+  });
+
+  const response = await fetch(`${baseUrl}/api/bookings/confirm`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      orderCode: ORDER_CODE,
+      accessToken,
+      customerName: 'Nguyễn An',
+      phone: '0901234567',
+      tableId: 'VIP-01',
+      tableName: 'VIP 01',
+      tableZone: 'VIP',
+      bookingDate: '2026-12-01',
+      bookingTime: '03:00',
+      depositAmount: 150000,
+      preorderedItems: [],
+    }),
+  });
+  assert.equal(response.status, 201);
+  assert.deepEqual(await response.json(), { ok: true });
+  assert.equal(calls.length, 4);
+  const insertCall = calls.find(
+    ({ url, options }) =>
+      url.includes('/rest/v1/club_bookings') && options.method === 'POST',
+  );
+  const storedBooking = JSON.parse(insertCall.options.body);
+  assert.equal(
+    storedBooking.customer_token_hash,
+    createHash('sha256').update(accessToken).digest('hex'),
+  );
+  assert.equal('accessToken' in storedBooking, false);
+  assert.equal(storedBooking.table_name, 'VIP 01');
+});
+
+test('rejects booking times outside the overnight operating window', async (t) => {
+  const baseUrl = await startServer(t, { env: {} });
+  const response = await fetch(`${baseUrl}/api/bookings/confirm`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      orderCode: ORDER_CODE,
+      accessToken: 'a'.repeat(64),
+      customerName: 'Nguyễn An',
+      phone: '0901234567',
+      tableId: 'VIP-01',
+      tableName: 'VIP 01',
+      tableZone: 'VIP',
+      bookingDate: '2026-12-01',
+      bookingTime: '03:01',
+      depositAmount: 150000,
+      preorderedItems: [],
+    }),
+  });
+  assert.equal(response.status, 400);
+});
+
+test('does not claim table availability when Supabase is not configured', async (t) => {
+  const baseUrl = await startServer(t, { env: {} });
+  const response = await fetch(
+    `${baseUrl}/api/bookings/availability?tableId=VIP-01&date=2030-01-15`,
+  );
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), {
+    error: 'Staff billing is not configured on the server.',
   });
 });

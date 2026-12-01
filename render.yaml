@@ -8,7 +8,19 @@ services:
     startCommand: npm start
     healthCheckPath: /health
     envVars:
-      - key: MANUAL_APPROVAL_TOKEN
+      - key: SEPAY_API_TOKEN
         sync: false
+      - key: SEPAY_ACCOUNT_NUMBER
+        value: "0905278153"
+      - key: SEPAY_API_URL
+        value: https://my.sepay.vn/userapi/transactions/list
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: DEMO_PRICE_DISCOUNT_PERCENT
+        value: "95"
       - key: CORS_ORIGINS
         value: "*"
