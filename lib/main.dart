@@ -3889,12 +3889,45 @@ class MyTicketsScreen extends StatelessWidget {
                             ) &&
                             booking.billAccessToken.isNotEmpty) ...[
                           const SizedBox(height: 4),
-                          Text(
-                            'Mã giao dịch: ${booking.orderCode}',
-                            style: const TextStyle(
-                              fontSize: 11.5,
-                              color: Colors.white54,
-                            ),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Flexible(
+                                child: SelectableText(
+                                  'Mã giao dịch: ${booking.orderCode}',
+                                  style: const TextStyle(
+                                    fontSize: 11.5,
+                                    color: Colors.white54,
+                                  ),
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: 'Sao chép mã giao dịch',
+                                visualDensity: VisualDensity.compact,
+                                constraints: const BoxConstraints(
+                                  minWidth: 36,
+                                  minHeight: 36,
+                                ),
+                                onPressed: () async {
+                                  await Clipboard.setData(
+                                    ClipboardData(text: booking.orderCode),
+                                  );
+                                  if (!context.mounted) return;
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Đã sao chép mã giao dịch.',
+                                      ),
+                                    ),
+                                  );
+                                },
+                                icon: const Icon(
+                                  Icons.copy,
+                                  size: 16,
+                                  color: VegasColors.cyanGlow,
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                         const SizedBox(height: 10),

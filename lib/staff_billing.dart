@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -798,7 +799,12 @@ class _StaffDashboardScreenState extends State<StaffDashboardScreen> {
       await _loadMenu();
       _showMessage(itemId == null ? 'Đã thêm món.' : 'Đã cập nhật món.');
     } on BillingException catch (error) {
-      _showMessage(error.message, isError: true);
+      _showMessage(
+        error.message == 'Staff endpoint not found.'
+            ? 'Backend Render chưa có API sửa món. Hãy deploy bản mới rồi thử lại.'
+            : error.message,
+        isError: true,
+      );
     } on TimeoutException {
       _showMessage('Kết nối quá thời gian khi lưu món.', isError: true);
     } on http.ClientException {
@@ -1012,7 +1018,26 @@ class _StaffDashboardScreenState extends State<StaffDashboardScreen> {
               ),
             ),
             Text('Khách: ${booking['customerName']} • ${booking['phone']}'),
-            Text('Mã vé: ${booking['orderCode']}'),
+            Row(
+              children: [
+                Expanded(
+                  child: SelectableText(
+                    'Mã giao dịch: ${booking['orderCode']}',
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Sao chép mã giao dịch',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () async {
+                    await Clipboard.setData(
+                      ClipboardData(text: booking['orderCode'] as String),
+                    );
+                    if (mounted) _showMessage('Đã sao chép mã giao dịch.');
+                  },
+                  icon: const Icon(Icons.copy, size: 18),
+                ),
+              ],
+            ),
             const Divider(),
             if (items.isEmpty)
               const Text('Chưa ghi nhận món.')
